@@ -28,7 +28,7 @@ public final class CombatSystem {
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             for (HitBack hit : pending) {
                 // لا يقتلك: يتوقف إذا كان دمك قليلاً
-                if (hit.ai().isAlive() && hit.player().getHealth() > 2
+                if (hit.ai().isAlive() && !hit.ai().isRetreating() && hit.player().getHealth() > 2
                         && hit.ai().squaredDistanceTo(hit.player()) < 25
                         && hit.player().getEntityWorld() instanceof ServerWorld world) {
                     hit.ai().swingHand(Hand.MAIN_HAND);
@@ -52,7 +52,7 @@ public final class CombatSystem {
         for (HostileEntity mob : world.getEntitiesByClass(HostileEntity.class,
                 ai.getBoundingBox().expand(12),
                 m -> m.isAlive() && m.getType() != EntityType.CREEPER
-                        && m.getType() != EntityType.ENDERMAN)) {
+                        && m.getType() != EntityType.ENDERMAN && ai.canSee(m))) {
             // الوحوش تهاجمه
             if (!(mob.getTarget() instanceof PlayerEntity)) mob.setTarget(ai);
             if (nearest == null || ai.squaredDistanceTo(mob) < ai.squaredDistanceTo(nearest)) {
@@ -63,11 +63,14 @@ public final class CombatSystem {
             if (ticks % 40 == 0) ai.heal(1.0f);
             return;
         }
+        // وقت الهروب لا يقاتل
+        if (ai.isRetreating()) return;
         ai.getLookControl().lookAt(nearest);
         ai.getNavigation().startMovingTo(nearest, 1.2);
         if (ticks % 15 == 0 && ai.squaredDistanceTo(nearest) < 6) {
             ai.swingHand(Hand.MAIN_HAND);
-            nearest.damage(world, world.getDamageSources().mobAttack(ai), 4.0f);
+            float power = ai.plan().ironMade >= 2 ? 6.0f : 4.0f; // السيف الحديدي أقوى
+            nearest.damage(world, world.getDamageSources().mobAttack(ai), power);
         }
     }
 }
