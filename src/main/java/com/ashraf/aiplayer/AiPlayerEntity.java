@@ -95,6 +95,7 @@ public class AiPlayerEntity extends PathAwareEntity {
     protected void initGoals() {
         goalSelector.add(0, new SwimGoal(this));
         goalSelector.add(1, new RetreatGoal());
+        goalSelector.add(2, new HuntPlayerGoal(this));
         goalSelector.add(2, new FleeGoal());
         goalSelector.add(3, new WorkGoal());
         goalSelector.add(4, new FollowGoal());
@@ -510,113 +511,4 @@ public class AiPlayerEntity extends PathAwareEntity {
             if (stair == null) {
                 // ينزل بدرج حتى مستوى 16 ثم يحفر نفقاً مستقيماً
                 BlockPos ahead = getBlockPos().offset(dir);
-                stair = (getBlockY() > 16 ? ahead.down() : ahead).toImmutable();
-                walkTime = 0;
-                if (!isSafe(stair)) {
-                    turn();
-                    return;
-                }
-            }
-            for (BlockPos pos : new BlockPos[]{stair.up(2), stair.up(), stair}) {
-                BlockState state = getEntityWorld().getBlockState(pos);
-                if (!state.getCollisionShape(getEntityWorld(), pos).isEmpty()) {
-                    getNavigation().stop();
-                    mineAndCollect(pos);
-                    return;
-                }
-            }
-            Vec3d target = Vec3d.ofBottomCenter(stair);
-            getMoveControl().moveTo(target.x, target.y, target.z, 1.0);
-            if (getBlockPos().equals(stair)) stair = null;
-            else if (++walkTime > 60) turn();
-        }
-
-        private void mineAndCollect(BlockPos pos) {
-            BlockState state = getEntityWorld().getBlockState(pos);
-            if (plan.ironMade > 0) hold(Items.IRON_PICKAXE);
-            else if (plan.stonePick) hold(Items.STONE_PICKAXE);
-            else if (plan.woodPick) hold(Items.WOODEN_PICKAXE);
-            if (!mine(pos)) return;
-            if (state.isOf(Blocks.STONE) || state.isOf(Blocks.COBBLESTONE)
-                    || state.isOf(Blocks.DEEPSLATE) || state.isOf(Blocks.COBBLED_DEEPSLATE)) plan.cobble++;
-            // الخشبي لا يستخرج الحديد
-            else if (state.isIn(BlockTags.IRON_ORES) && plan.stonePick) plan.rawIron++;
-            else if (state.isIn(BlockTags.COAL_ORES) && plan.woodPick) plan.coal++;
-        }
-
-        private boolean isSafe(BlockPos next) {
-            World world = getEntityWorld();
-            if (world.getBlockState(next.down()).getCollisionShape(world, next.down()).isEmpty()) return false;
-            for (BlockPos pos : new BlockPos[]{next.down(), next, next.up(), next.up(2)}) {
-                if (!world.getBlockState(pos).getFluidState().isEmpty()) return false;
-                for (Direction d : Direction.values()) {
-                    if (!world.getBlockState(pos.offset(d)).getFluidState().isEmpty()) return false;
-                }
-            }
-            for (BlockPos pos : new BlockPos[]{next, next.up(), next.up(2)}) {
-                BlockState s = world.getBlockState(pos);
-                boolean natural = s.isIn(BlockTags.DIRT) || s.isIn(BlockTags.BASE_STONE_OVERWORLD)
-                        || s.isOf(Blocks.SAND) || s.isOf(Blocks.GRAVEL) || s.isOf(Blocks.COBBLESTONE)
-                        || s.isIn(BlockTags.IRON_ORES) || s.isIn(BlockTags.COAL_ORES);
-                if (!natural && !s.getCollisionShape(world, pos).isEmpty()) return false;
-            }
-            return true;
-        }
-
-        private void turn() {
-            dir = dir.rotateYClockwise();
-            stair = null;
-            cooldown = 10;
-        }
-
-        private void wander() {
-            if (!getNavigation().isIdle()) return;
-            Vec3d spot = NoPenaltyTargeting.find(AiPlayerEntity.this, 12, 5);
-            if (spot != null) getNavigation().startMovingTo(spot.x, spot.y, spot.z, 1.0);
-        }
-
-        private boolean mine(BlockPos pos) {
-            if (!pos.equals(mining)) {
-                mining = pos.toImmutable();
-                mineTime = 0;
-            }
-            Vec3d c = Vec3d.ofCenter(pos);
-            getLookControl().lookAt(c.x, c.y, c.z);
-            if (++mineTime % 5 == 0) swingHand(Hand.MAIN_HAND);
-            if (mineTime < 30) return false;
-            getEntityWorld().breakBlock(pos, false, AiPlayerEntity.this);
-            mining = null;
-            return true;
-        }
-    }
-
-    private class FollowGoal extends Goal {
-        private PlayerEntity target;
-
-        FollowGoal() {
-            setControls(EnumSet.of(Control.MOVE, Control.LOOK));
-        }
-
-        @Override
-        public boolean canStart() {
-            target = getEntityWorld().getClosestPlayer(AiPlayerEntity.this, 48);
-            return !hunted && target != null && squaredDistanceTo(target) > 16;
-        }
-
-        @Override
-        public boolean shouldContinue() {
-            return !hunted && target != null && target.isAlive() && squaredDistanceTo(target) > 9;
-        }
-
-        @Override
-        public void tick() {
-            getLookControl().lookAt(target);
-            getNavigation().startMovingTo(target, 1.1);
-        }
-
-        @Override
-        public void stop() {
-            getNavigation().stop();
-        }
-    }
-}
+                stair = (getBlockY() > 16 ? ahead.down() : ahe
