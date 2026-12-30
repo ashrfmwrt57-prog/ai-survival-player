@@ -10,7 +10,8 @@ import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.text.Text;
-import net.minecraft.util.Hand;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.world.Heightmap;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -42,11 +43,11 @@ public final class CombatSystem {
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             for (HitBack hit : pending) {
                 // لا يقتلك: يتوقف إذا كان دمك قليلاً
-                if (hit.ai().isAlive() && !hit.ai().isRetreating() && hit.player().getHealth() > 2
-                        && hit.ai().squaredDistanceTo(hit.player()) < 25
-                        && hit.player().getEntityWorld() instanceof ServerWorld world) {
-                    hit.ai().swingHand(Hand.MAIN_HAND);
-                    hit.player().damage(world, world.getDamageSources().mobAttack(hit.ai()), 2.0f);
+                // وقت المطاردة: HuntPlayerGoal و FleeGoal هما المسؤولان
+                if (hit.ai().isAlive() && !hit.ai().isRetreating() && !AiPlayerEntity.isHunted()
+                        && !hit.ai().isHuntingPlayer() && hit.player().getHealth() > 2
+                        && hit.ai().isFacing(hit.player())) {
+                    hit.ai().tryAttack(hit.player(), 2.0f);
                 }
             }
             pending.clear();
@@ -58,7 +59,17 @@ public final class CombatSystem {
                     if (!(player.getEntityWorld() instanceof ServerWorld world)) return false;
                     Entity born = r.type().create(world, SpawnReason.MOB_SUMMONED);
                     if (born == null) return true;
-                    born.refreshPositionAndAngles(player.getX(), player.getY(), player.getZ(), 0, 0);
+                    double x = player.getX(), y = player.getY(), z = player.getZ();
+                    if (!world.getDimension().hasCeiling()) {
+                        double angle = world.getRandom().nextDouble() * Math.PI * 2;
+                        x += Math.cos(angle) * 48;
+                        z += Math.sin(angle) * 48;
+                        BlockPos ground = BlockPos.ofFloored(x, y, z);
+                        world.getChunk(ground); // يحمّل المنطقة قبل قياس الارتفاع
+                        y = world.getTopY(Heightmap.Type.MOTION_BLOCKING_NO_LEAVES,
+                                ground.getX(), ground.getZ());
+                    }
+                    born.refreshPositionAndAngles(x, y, z, 0, 0);
                     world.spawnEntity(born);
                     player.sendMessage(Text.literal("AI: I'm back!"), false);
                     return true;
@@ -83,7 +94,8 @@ public final class CombatSystem {
                         && m.getType() != EntityType.ENDERMAN && ai.canSee(m))) {
             // الوحوش تهاجمه
             if (!(mob.getTarget() instanceof PlayerEntity)) mob.setTarget(ai);
-            if (nearest == null || ai.squaredDistanceTo(mob) < ai.squaredDistanceTo(nearest)) {
+            boolean threat = ai.squaredDistanceTo(mob) < 16 || ai.getAttacker() == mob;
+            if (threat && (nearest == null || ai.squaredDistanceTo(mob) < ai.squaredDistanceTo(nearest))) {
                 nearest = mob;
             }
         }
@@ -91,14 +103,11 @@ public final class CombatSystem {
             if (ticks % 40 == 0) ai.heal(1.0f);
             return;
         }
-        // وقت الهروب لا يقاتل
-        if (ai.isRetreating()) return;
-        ai.getLookControl().lookAt(nearest);
+        // وقت الهروب أو مطاردة اللاعب لا يقاتل الوحوش
+        if (ai.isRetreating() || ai.isHuntingPlayer()) return;
+        ai.equipWeapon(false);
+        ai.face(nearest);
         ai.getNavigation().startMovingTo(nearest, 1.2);
-        if (ticks % 15 == 0 && ai.squaredDistanceTo(nearest) < 6) {
-            ai.swingHand(Hand.MAIN_HAND);
-            float power = ai.plan().ironMade >= 2 ? 6.0f : 4.0f; // السيف الحديدي أقوى
-            nearest.damage(world, world.getDamageSources().mobAttack(ai), power);
-        }
+        ai.tryAttack(nearest);
     }
 }

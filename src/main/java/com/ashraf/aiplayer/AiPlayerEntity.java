@@ -4,8 +4,12 @@ import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.LodestoneTrackerComponent;
+import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.EquipmentSlot;
+import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.ai.NoPenaltyTargeting;
 import net.minecraft.entity.ai.goal.Goal;
 import net.minecraft.entity.ai.goal.SwimGoal;
@@ -21,12 +25,14 @@ import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.registry.tag.BlockTags;
+import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.storage.ReadView;
 import net.minecraft.storage.WriteView;
 import net.minecraft.text.Text;
 import net.minecraft.util.Hand;
+import net.minecraft.util.math.GlobalPos;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
@@ -34,9 +40,11 @@ import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.LightType;
 import net.minecraft.world.World;
 
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 public class AiPlayerEntity extends PathAwareEntity {
@@ -48,6 +56,11 @@ public class AiPlayerEntity extends PathAwareEntity {
     private final InventorySystem inventory = new InventorySystem();
     private LootGoal lootGoal;
     private BlockPos surfacePos; // آخر مكان قبل النزول
+    private boolean mineWood; // وجد خشب منجم
+    private boolean hasShield;
+    private int eatWait, trapWait, attackCooldown, escapeCheck;
+    private boolean huntingPlayer;
+    private Vec3d lastSpot, lastDir;
 
     static {
         // أوامر الدردشة
@@ -100,6 +113,216 @@ public class AiPlayerEntity extends PathAwareEntity {
         return lootGoal == null ? null : lootGoal.spot();
     }
 
+    public boolean hasWeapon() {
+        return !bestWeapon(false).isEmpty();
+    }
+
+    // قوة السلاح حسب مادته
+    private static float weaponPower(ItemStack s) {
+        if (s.isOf(Items.NETHERITE_SWORD) || s.isOf(Items.NETHERITE_AXE)) return 8.0f;
+        if (s.isOf(Items.DIAMOND_SWORD) || s.isOf(Items.DIAMOND_AXE)) return 7.0f;
+        if (s.isOf(Items.IRON_SWORD) || s.isOf(Items.IRON_AXE)) return 6.0f;
+        if (s.isIn(ItemTags.SWORDS) || s.isIn(ItemTags.AXES)) return 4.0f;
+        return 2.0f;
+    }
+
+    // من الحقيبة ومما صنعه: السيف عادة، والفأس ضد الدرع
+    private ItemStack bestWeapon(boolean breakShield) {
+        List<ItemStack> owned = new ArrayList<>();
+        for (int i = 0; i < inventory.bag().size(); i++) owned.add(inventory.bag().getStack(i));
+        if (plan.ironMade >= 2) owned.add(new ItemStack(Items.IRON_SWORD));
+        if (plan.ironMade >= 7) owned.add(new ItemStack(Items.IRON_AXE));
+        if (plan.stoneSword) owned.add(new ItemStack(Items.STONE_SWORD));
+        if (plan.stoneAxe) owned.add(new ItemStack(Items.STONE_AXE));
+        ItemStack best = ItemStack.EMPTY;
+        float bestScore = 0;
+        for (ItemStack s : owned) {
+            boolean sword = s.isIn(ItemTags.SWORDS), axe = s.isIn(ItemTags.AXES);
+            if (!sword && !axe) continue;
+            float score = weaponPower(s) + ((breakShield ? axe : sword) ? 100 : 0);
+            if (score > bestScore) {
+                best = s;
+                bestScore = score;
+            }
+        }
+        return best;
+    }
+
+    public void equipWeapon(boolean breakShield) {
+        ItemStack best = bestWeapon(breakShield);
+        if (!best.isEmpty() && !getMainHandStack().isOf(best.getItem())) {
+            setStackInHand(Hand.MAIN_HAND, best.copy());
+        }
+    }
+
+    public float attackPower() {
+        float power = weaponPower(getMainHandStack());
+        return hunted ? power + 1.0f : power;
+    }
+
+    // كل الهجمات تمر من هنا بمهلة واحدة مشتركة، فلا تتكرر
+    public boolean tryAttack(LivingEntity target) {
+        return tryAttack(target, -1);
+    }
+
+    public boolean tryAttack(LivingEntity target, float damage) {
+        if (attackCooldown > 0 || !target.isAlive() || squaredDistanceTo(target) >= 6 || !canSee(target)
+                || !(getEntityWorld() instanceof ServerWorld world)) return false;
+        equipWeapon(target.isBlocking());
+        face(target);
+        swingHand(Hand.MAIN_HAND);
+        target.damage(world, world.getDamageSources().mobAttack(this), damage < 0 ? attackPower() : damage);
+        attackCooldown = 15;
+        return true;
+    }
+
+    public boolean isHuntingPlayer() {
+        return huntingPlayer;
+    }
+
+    public void setHuntingPlayer(boolean value) {
+        huntingPlayer = value;
+    }
+
+    private boolean wantsToFight(PlayerEntity player) {
+        return !player.isCreative() && !player.isSpectator()
+                && (player.getHealth() <= 6 || readyToFight()) && canSee(player);
+    }
+
+    // يختار أبعد طريق لا يمر بجانب اللاعب، ويغير الاتجاه إذا علق
+    private void escapeFrom(PlayerEntity threat) {
+        boolean check = age - escapeCheck >= 20;
+        if (!check && !getNavigation().isIdle()) return;
+        Vec3d here = new Vec3d(getX(), getY(), getZ());
+        boolean stuck = check && lastSpot != null && here.squaredDistanceTo(lastSpot) < 2.25;
+        if (check) {
+            lastSpot = here;
+            escapeCheck = age;
+        }
+        double current = distanceTo(threat);
+        Path best = null;
+        double bestScore = -1;
+        Vec3d bestDir = null;
+        for (int i = 0; i < 10; i++) {
+            Vec3d spot = NoPenaltyTargeting.find(this, 24, 7);
+            if (spot == null) continue;
+            double away = Math.sqrt(threat.squaredDistanceTo(spot.x, spot.y, spot.z));
+            if (away <= current) continue; // لا يرجع نحوك
+            Path path = getNavigation().findPathTo(BlockPos.ofFloored(spot), 0);
+            if (path == null) continue;
+            double score = away;
+            for (int n = 0; n < path.getLength(); n++) {
+                double near = Math.sqrt(threat.squaredDistanceTo(Vec3d.ofCenter(path.getNodePos(n))));
+                if (near < 4 && near < current) {
+                    score -= 30;
+                    break;
+                }
+            }
+            Vec3d way = spot.subtract(here).normalize();
+            if (stuck && lastDir != null && way.dotProduct(lastDir) > 0.5) score -= 20;
+            if (best == null || score > bestScore) {
+                best = path;
+                bestScore = score;
+                bestDir = way;
+            }
+        }
+        if (best == null) return;
+        lastDir = bestDir;
+        getNavigation().startMovingAlong(best, 1.4);
+    }
+
+    // يلف وجهه وجسمه نحو الهدف
+    public void face(Entity target) {
+        float yaw = (float) (Math.toDegrees(Math.atan2(target.getZ() - getZ(), target.getX() - getX())) - 90);
+        setYaw(yaw);
+        setBodyYaw(yaw);
+        setHeadYaw(yaw);
+        getLookControl().lookAt(target, 60, 60);
+    }
+
+    public boolean isFacing(Entity target) {
+        float yaw = (float) (Math.toDegrees(Math.atan2(target.getZ() - getZ(), target.getX() - getX())) - 90);
+        return Math.abs(MathHelper.wrapDegrees(yaw - getBodyYaw())) < 80;
+    }
+
+    // في المطاردة يهاجمك إذا كان جاهزاً
+    public boolean readyToFight() {
+        return hunted && hasWeapon() && getHealth() >= 20;
+    }
+
+    private static boolean isMeal(ItemStack s) {
+        return s.contains(DataComponentTypes.FOOD) && !InventorySystem.isJunk(s);
+    }
+
+    public int foodCount() {
+        int count = 0;
+        for (int i = 0; i < inventory.bag().size(); i++) {
+            if (isMeal(inventory.bag().getStack(i))) count += inventory.bag().getStack(i).getCount();
+        }
+        return count;
+    }
+
+    private void eat() {
+        if (eatWait > 0 || getHealth() > getMaxHealth() - 4) return;
+        for (int i = 0; i < inventory.bag().size(); i++) {
+            if (isMeal(inventory.bag().getStack(i))) {
+                inventory.bag().removeStack(i, 1);
+                heal(4.0f);
+                eatWait = 60;
+                return;
+            }
+        }
+    }
+
+    // دم أكثر ودرع أثناء المطاردة
+    private void hardMode() {
+        var max = getAttributeInstance(EntityAttributes.MAX_HEALTH);
+        double wanted = hunted ? 40.0 : 20.0;
+        if (max != null && max.getBaseValue() != wanted) {
+            max.setBaseValue(wanted);
+            setHealth(hunted ? 40.0f : Math.min(getHealth(), 20.0f));
+        }
+        if (hunted && !hasShield && plan.planks >= 6 && plan.ingots >= 1) {
+            plan.planks -= 6;
+            plan.ingots--;
+            hasShield = true;
+        }
+        if (hasShield && getOffHandStack().isEmpty()) setStackInHand(Hand.OFF_HAND, new ItemStack(Items.SHIELD));
+    }
+
+    // فخ: حفرة بعمق 3 بينه وبينك
+    private void makeTrap(ServerWorld world) {
+        if (!hunted || trapWait > 0) return;
+        PlayerEntity player = world.getClosestPlayer(this, 16);
+        if (player == null || player.isCreative() || player.isSpectator()) return;
+        double distance = distanceTo(player);
+        if (distance < 6) return;
+        BlockPos top = BlockPos.ofFloored(getX() + (player.getX() - getX()) * 3 / distance, getY() - 1,
+                getZ() + (player.getZ() - getZ()) * 3 / distance);
+        BlockPos[] hole = {top, top.down(), top.down(2)};
+        for (BlockPos pos : hole) {
+            BlockState s = world.getBlockState(pos);
+            if (!(s.isIn(BlockTags.DIRT) || s.isIn(BlockTags.BASE_STONE_OVERWORLD) || s.isOf(Blocks.SAND))) return;
+            for (Direction d : Direction.values()) {
+                if (!world.getBlockState(pos.offset(d)).getFluidState().isEmpty()) return;
+            }
+        }
+        for (BlockPos pos : hole) world.breakBlock(pos, false, this);
+        swingHand(Hand.MAIN_HAND);
+        trapWait = 200;
+    }
+
+    // ضروري حتى تتحرك يده
+    @Override
+    public void tickMovement() {
+        tickHandSwing();
+        super.tickMovement();
+    }
+
+    public boolean hasMineWood() {
+        return mineWood;
+    }
+
     public BlockPos surface() {
         return surfacePos;
     }
@@ -130,6 +353,7 @@ public class AiPlayerEntity extends PathAwareEntity {
         if (plan.woodPick) dropMany(world, Items.WOODEN_PICKAXE, 1);
         if (plan.stonePick) dropMany(world, Items.STONE_PICKAXE, 1);
         if (plan.stoneAxe) dropMany(world, Items.STONE_AXE, 1);
+        if (hasShield) dropMany(world, Items.SHIELD, 1);
         if (plan.stoneSword) dropMany(world, Items.STONE_SWORD, 1);
         // بنفس ترتيب SurvivalPlan.Iron
         Item[] iron = {Items.IRON_PICKAXE, Items.IRON_SWORD, Items.IRON_CHESTPLATE, Items.IRON_LEGGINGS,
@@ -155,6 +379,7 @@ public class AiPlayerEntity extends PathAwareEntity {
     protected void writeCustomData(WriteView view) {
         super.writeCustomData(view);
         plan.save(view);
+        view.putBoolean("AiShield", hasShield);
         inventory.save(view);
     }
 
@@ -162,6 +387,7 @@ public class AiPlayerEntity extends PathAwareEntity {
     protected void readCustomData(ReadView view) {
         super.readCustomData(view);
         plan.load(view);
+        hasShield = view.getBoolean("AiShield", false);
         inventory.load(view);
     }
 
@@ -174,6 +400,7 @@ public class AiPlayerEntity extends PathAwareEntity {
         lootGoal = new LootGoal(this);
         goalSelector.add(3, new EscapeHoleGoal(this));
         goalSelector.add(4, lootGoal);
+        goalSelector.add(4, new FoodHuntGoal(this));
         goalSelector.add(5, new WorkGoal());
         goalSelector.add(6, new CaveExploreGoal(this));
         goalSelector.add(7, new FollowGoal());
@@ -181,6 +408,17 @@ public class AiPlayerEntity extends PathAwareEntity {
 
     @Override
     public boolean damage(ServerWorld world, DamageSource source, float amount) {
+        if (hunted && source.getAttacker() instanceof PlayerEntity attacker) {
+            // يصد من الأمام، ويتفادى أحياناً
+            boolean blocked = hasShield && isFacing(attacker) && getRandom().nextFloat() < 0.6f;
+            if (blocked || getRandom().nextFloat() < 0.35f) {
+                double side = getRandom().nextBoolean() ? 0.6 : -0.6;
+                Vec3d look = attacker.getRotationVector();
+                addVelocity(-look.z * side, 0.2, look.x * side);
+                return false;
+            }
+        }
+        if (source.getAttacker() instanceof PlayerEntity behind && !isFacing(behind)) panic = 120;
         boolean hurt = super.damage(world, source, amount);
         // إذا ضربته: يهرب أحياناً، ودائماً إذا كان دمه قليلاً
         if (hurt && source.getAttacker() instanceof PlayerEntity
@@ -197,19 +435,40 @@ public class AiPlayerEntity extends PathAwareEntity {
         if (age % 5 == 0 && isAlive() && getEntityWorld() instanceof ServerWorld serverWorld) {
             inventory.pickUpNearby(this, serverWorld);
         }
-        if (getEntityWorld().isClient() || age % 10 != 0) return;
+        if (getEntityWorld().isClient()) return;
+        if (attackCooldown > 0) attackCooldown--;
+        if (eatWait > 0) eatWait--;
+        if (trapWait > 0) trapWait--;
+        if (age % 10 != 0) return;
+        hardMode();
+        eat();
+        if (getEntityWorld() instanceof ServerWorld trapWorld) makeTrap(trapWorld);
         checkDanger();
-        if (!hunted) return;
-        // بوصلة: الاتجاه والمسافة على الشاشة
-        if (getEntityWorld().getClosestPlayer(this, -1) instanceof ServerPlayerEntity player) {
-            double dx = getX() - player.getX();
-            double dz = getZ() - player.getZ();
-            float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90);
-            float turn = MathHelper.wrapDegrees(yaw - player.getYaw());
-            String way = Math.abs(turn) < 45 ? "AHEAD" : Math.abs(turn) > 135 ? "BEHIND"
-                    : turn > 0 ? "RIGHT" : "LEFT";
-            player.sendMessage(Text.literal("AI: " + way + " " + (int) distanceTo(player) + " blocks"), true);
+        updateCompass();
+    }
+
+    // بوصلة حقيقية تأشر على مكانه وقت المطاردة، وتختفي عند stop
+    private void updateCompass() {
+        if (!(getEntityWorld() instanceof ServerWorld world)
+                || !(world.getClosestPlayer(this, -1) instanceof ServerPlayerEntity player)) return;
+        ItemStack compass = null;
+        for (int i = 0; i < player.getInventory().size(); i++) {
+            ItemStack stack = player.getInventory().getStack(i);
+            Text name = stack.get(DataComponentTypes.CUSTOM_NAME);
+            if (stack.isOf(Items.COMPASS) && name != null && name.getString().equals("AI Compass")) {
+                if (!hunted) player.getInventory().setStack(i, ItemStack.EMPTY);
+                else compass = stack;
+            }
         }
+        if (!hunted) return;
+        boolean missing = compass == null;
+        if (missing) {
+            compass = new ItemStack(Items.COMPASS);
+            compass.set(DataComponentTypes.CUSTOM_NAME, Text.literal("AI Compass"));
+        }
+        compass.set(DataComponentTypes.LODESTONE_TRACKER, new LodestoneTrackerComponent(
+                Optional.of(GlobalPos.create(world.getRegistryKey(), getBlockPos())), false));
+        if (missing) player.getInventory().insertStack(compass);
     }
 
     // يهرب عند 8 نقاط صحة ولا يعود قبل 16
@@ -230,7 +489,7 @@ public class AiPlayerEntity extends PathAwareEntity {
         boolean burning = isInLava() || isOnFire();
         if (getHealth() <= 8 || burning) recovering = true;
         else if (getHealth() >= 16) recovering = false;
-        retreating = recovering || creeper || close >= 3;
+        retreating = recovering || creeper || close >= 2 || (close >= 1 && !hasWeapon());
     }
 
     private class RetreatGoal extends Goal {
@@ -255,10 +514,15 @@ public class AiPlayerEntity extends PathAwareEntity {
 
         @Override
         public void tick() {
+            PlayerEntity chaser = getEntityWorld().getClosestPlayer(AiPlayerEntity.this, 32);
+            if (chaser != null && (hunted || panic > 0) && !chaser.isCreative() && !chaser.isSpectator()) {
+                escapeFrom(chaser);
+                return;
+            }
             if (age % 10 != 0 && !getNavigation().isIdle()) return;
             Vec3d spot = null;
             if (danger != null) {
-                spot = NoPenaltyTargeting.findFrom(AiPlayerEntity.this, 16, 7,
+                spot = NoPenaltyTargeting.findFrom(AiPlayerEntity.this, 24, 7,
                         new Vec3d(danger.getX(), danger.getY(), danger.getZ()));
             } else if (isInLava() || isOnFire()) {
                 spot = NoPenaltyTargeting.find(AiPlayerEntity.this, 10, 5);
@@ -278,7 +542,15 @@ public class AiPlayerEntity extends PathAwareEntity {
         public boolean canStart() {
             threat = getEntityWorld().getClosestPlayer(AiPlayerEntity.this, 20);
             if (threat == null) return false;
-            return panic > 0 || (hunted && squaredDistanceTo(threat) < 256);
+            if (wantsToFight(threat)) return false;
+            return panic > 0 || (hunted && squaredDistanceTo(threat) < 400);
+        }
+
+        @Override
+        public boolean shouldContinue() {
+            // يبتعد مسافة كبيرة قبل أن يتوقف
+            return threat != null && threat.isAlive() && threat.getEntityWorld() == getEntityWorld()
+                    && !wantsToFight(threat) && (panic > 0 || hunted) && squaredDistanceTo(threat) < 1600;
         }
 
         @Override
@@ -288,17 +560,9 @@ public class AiPlayerEntity extends PathAwareEntity {
 
         @Override
         public void tick() {
-            if (getNavigation().isIdle() || age % 10 == 0) {
-                Vec3d away = NoPenaltyTargeting.findFrom(AiPlayerEntity.this, 16, 7,
-                        new Vec3d(threat.getX(), threat.getY(), threat.getZ()));
-                if (away != null) getNavigation().startMovingTo(away.x, away.y, away.z, 1.35);
-            }
+            escapeFrom(threat);
             // إذا حاصرته يقاتل (ولا يقتلك)
-            if (hunted && age % 20 == 0 && squaredDistanceTo(threat) < 6 && threat.getHealth() > 2
-                    && getEntityWorld() instanceof ServerWorld world) {
-                swingHand(Hand.MAIN_HAND);
-                threat.damage(world, world.getDamageSources().mobAttack(AiPlayerEntity.this), 2.0f);
-            }
+            if (hunted) tryAttack(threat);
         }
     }
 
@@ -471,11 +735,18 @@ public class AiPlayerEntity extends PathAwareEntity {
         }
 
         private void chop() {
-            if (log == null || !getEntityWorld().getBlockState(log).isIn(BlockTags.LOGS)) {
+            if (log == null || !isWood(getEntityWorld().getBlockState(log))) {
                 walkTime = 0;
                 log = BlockPos.findClosest(getBlockPos(), 16, 6,
                         pos -> !unreachable.contains(pos) && isTreeLog(pos))
                         .map(BlockPos::toImmutable).orElse(null);
+                // لا توجد أشجار (صحراء): يأخذ خشب المنجم
+                if (log == null) {
+                    log = BlockPos.findClosest(getBlockPos(), 16, 12,
+                            pos -> !unreachable.contains(pos) && isMineWood(pos))
+                            .map(BlockPos::toImmutable).orElse(null);
+                }
+                mineWood = log != null && isMineWood(log);
                 if (log == null) {
                     // تحت الأرض: يرجع للسطح أولاً
                     if (surface != null && getY() < surface.getY() - 3) {
@@ -490,8 +761,10 @@ public class AiPlayerEntity extends PathAwareEntity {
             Vec3d center = Vec3d.ofCenter(log);
             if (squaredDistanceTo(center) < 20) {
                 getNavigation().stop();
+                boolean isLog = getEntityWorld().getBlockState(log).isIn(BlockTags.LOGS);
                 if (mine(log)) {
-                    plan.logs++;
+                    if (isLog) plan.logs++;
+                    else plan.planks++;
                     log = null;
                 }
             } else {
@@ -501,6 +774,21 @@ public class AiPlayerEntity extends PathAwareEntity {
                     log = null;
                 }
             }
+        }
+
+        private boolean isWood(BlockState state) {
+            return state.isIn(BlockTags.LOGS) || state.isIn(BlockTags.PLANKS)
+                    || state.isIn(BlockTags.WOODEN_FENCES);
+        }
+
+        // خشب بجانب سكة أو خيوط عنكبوت = منجم (حتى لا يكسر بيتك)
+        private boolean isMineWood(BlockPos pos) {
+            if (!isWood(getEntityWorld().getBlockState(pos))) return false;
+            for (BlockPos near : BlockPos.iterate(pos.add(-3, -3, -3), pos.add(3, 3, 3))) {
+                BlockState s = getEntityWorld().getBlockState(near);
+                if (s.isOf(Blocks.COBWEB) || s.isOf(Blocks.RAIL)) return true;
+            }
+            return false;
         }
 
         // خام ظاهر فقط (بدون رؤية عبر الجدران) وبعيد عن السوائل
