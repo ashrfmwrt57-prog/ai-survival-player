@@ -1,5 +1,6 @@
 package com.ashraf.aiplayer;
 
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
@@ -44,6 +45,9 @@ public class AiPlayerEntity extends PathAwareEntity {
     private int panic;
     private boolean recovering, retreating;
     private HostileEntity danger;
+    private final InventorySystem inventory = new InventorySystem();
+    private LootGoal lootGoal;
+    private BlockPos surfacePos; // آخر مكان قبل النزول
 
     static {
         // أوامر الدردشة
@@ -55,6 +59,15 @@ public class AiPlayerEntity extends PathAwareEntity {
             } else if (text.equals("stop")) {
                 hunted = false;
                 sender.sendMessage(Text.literal("Friends again."), false);
+            }
+        });
+
+        // إذا قتلك يروح يأخذ أغراضك
+        ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
+            if (entity instanceof ServerPlayerEntity
+                    && source.getAttacker() instanceof AiPlayerEntity ai
+                    && ai.lootGoal != null) {
+                ai.lootGoal.goTo(entity.getBlockPos().toImmutable());
             }
         });
     }
@@ -75,6 +88,29 @@ public class AiPlayerEntity extends PathAwareEntity {
         return plan;
     }
 
+    public InventorySystem inventory() {
+        return inventory;
+    }
+
+    public static boolean isHunted() {
+        return hunted;
+    }
+
+    public BlockPos lootSpot() {
+        return lootGoal == null ? null : lootGoal.spot();
+    }
+
+    public BlockPos surface() {
+        return surfacePos;
+    }
+
+    // يسقط أغراض الحقيبة إذا مات حتى لا تضيع
+    @Override
+    public void onDeath(DamageSource source) {
+        if (getEntityWorld() instanceof ServerWorld world) inventory.dropAll(this, world);
+        super.onDeath(source);
+    }
+
     public boolean isRetreating() {
         return retreating;
     }
@@ -83,12 +119,14 @@ public class AiPlayerEntity extends PathAwareEntity {
     protected void writeCustomData(WriteView view) {
         super.writeCustomData(view);
         plan.save(view);
+        inventory.save(view);
     }
 
     @Override
     protected void readCustomData(ReadView view) {
         super.readCustomData(view);
         plan.load(view);
+        inventory.load(view);
     }
 
     @Override
@@ -97,8 +135,12 @@ public class AiPlayerEntity extends PathAwareEntity {
         goalSelector.add(1, new RetreatGoal());
         goalSelector.add(2, new HuntPlayerGoal(this));
         goalSelector.add(2, new FleeGoal());
-        goalSelector.add(3, new WorkGoal());
-        goalSelector.add(4, new FollowGoal());
+        lootGoal = new LootGoal(this);
+        goalSelector.add(3, new EscapeHoleGoal(this));
+        goalSelector.add(4, lootGoal);
+        goalSelector.add(5, new WorkGoal());
+        goalSelector.add(6, new CaveExploreGoal(this));
+        goalSelector.add(7, new FollowGoal());
     }
 
     @Override
@@ -116,6 +158,9 @@ public class AiPlayerEntity extends PathAwareEntity {
     public void tick() {
         super.tick();
         if (panic > 0) panic--;
+        if (age % 5 == 0 && isAlive() && getEntityWorld() instanceof ServerWorld serverWorld) {
+            inventory.pickUpNearby(this, serverWorld);
+        }
         if (getEntityWorld().isClient() || age % 10 != 0) return;
         checkDanger();
         if (!hunted) return;
@@ -425,7 +470,8 @@ public class AiPlayerEntity extends PathAwareEntity {
             World world = getEntityWorld();
             BlockState state = world.getBlockState(pos);
             boolean wanted = state.isIn(BlockTags.IRON_ORES)
-                    || (state.isIn(BlockTags.COAL_ORES) && plan.coal < 10);
+                    || (state.isIn(BlockTags.COAL_ORES) && plan.coal < 10)
+                    || (plan.ironMade > 0 && CaveExploreGoal.isExtraOre(state));
             if (!wanted || unreachable.contains(pos)) return false;
             boolean exposed = false;
             for (Direction d : Direction.values()) {
@@ -438,7 +484,10 @@ public class AiPlayerEntity extends PathAwareEntity {
 
         private boolean isCave(BlockPos pos) {
             World world = getEntityWorld();
-            return pos.getY() < getBlockY() - 3 && !unreachable.contains(pos)
+            // داخل الكهف يكمل الاستكشاف على نفس المستوى
+            boolean inside = world.getLightLevel(LightType.SKY, getBlockPos()) == 0
+                    && !pos.isWithinDistance(getBlockPos(), 5);
+            return (pos.getY() < getBlockY() - 3 || inside) && !unreachable.contains(pos)
                     && world.getBlockState(pos).isAir() && world.getBlockState(pos.up()).isAir()
                     && world.getLightLevel(LightType.SKY, pos) == 0
                     && !world.getBlockState(pos.down()).getCollisionShape(world, pos.down()).isEmpty();
@@ -489,7 +538,7 @@ public class AiPlayerEntity extends PathAwareEntity {
                 unreachable.add(found);
                 return;
             }
-            if (surface == null) surface = getBlockPos().toImmutable();
+            if (surface == null) surface = surfacePos = getBlockPos().toImmutable();
             cave = found;
             caveTime = 0;
         }
@@ -507,7 +556,7 @@ public class AiPlayerEntity extends PathAwareEntity {
         }
 
         private void digDown() {
-            if (surface == null) surface = getBlockPos().toImmutable();
+            if (surface == null) surface = surfacePos = getBlockPos().toImmutable();
             if (stair == null) {
                 // ينزل بدرج حتى مستوى 16 ثم يحفر نفقاً مستقيماً
                 BlockPos ahead = getBlockPos().offset(dir);
@@ -585,7 +634,9 @@ public class AiPlayerEntity extends PathAwareEntity {
             getLookControl().lookAt(c.x, c.y, c.z);
             if (++mineTime % 5 == 0) swingHand(Hand.MAIN_HAND);
             if (mineTime < 30) return false;
-            getEntityWorld().breakBlock(pos, false, AiPlayerEntity.this);
+            // الخامات الإضافية تسقط أغراضاً لتُلتقط
+            boolean drop = CaveExploreGoal.isExtraOre(getEntityWorld().getBlockState(pos));
+            getEntityWorld().breakBlock(pos, drop, AiPlayerEntity.this);
             mining = null;
             return true;
         }
