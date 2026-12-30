@@ -107,8 +107,44 @@ public class AiPlayerEntity extends PathAwareEntity {
     // يسقط أغراض الحقيبة إذا مات حتى لا تضيع
     @Override
     public void onDeath(DamageSource source) {
-        if (getEntityWorld() instanceof ServerWorld world) inventory.dropAll(this, world);
+        if (getEntityWorld() instanceof ServerWorld world && !isRemoved()) {
+            inventory.dropAll(this, world);
+            dropPlanItems(world);
+        }
         super.onDeath(source);
+    }
+
+    // المواد والأدوات التي جمعها وصنعها
+    private void dropPlanItems(ServerWorld world) {
+        // يفرغ المعدات أولاً حتى لا تتكرر
+        for (EquipmentSlot slot : EquipmentSlot.values()) equipStack(slot, ItemStack.EMPTY);
+        dropMany(world, Items.OAK_LOG, plan.logs);
+        dropMany(world, Items.OAK_PLANKS, plan.planks);
+        dropMany(world, Items.STICK, plan.sticks);
+        dropMany(world, Items.COBBLESTONE, plan.cobble);
+        dropMany(world, Items.CRAFTING_TABLE, plan.table);
+        dropMany(world, Items.COAL, plan.coal);
+        dropMany(world, Items.RAW_IRON, plan.rawIron);
+        dropMany(world, Items.IRON_INGOT, plan.ingots);
+        dropMany(world, Items.TORCH, plan.torches);
+        if (plan.woodPick) dropMany(world, Items.WOODEN_PICKAXE, 1);
+        if (plan.stonePick) dropMany(world, Items.STONE_PICKAXE, 1);
+        if (plan.stoneAxe) dropMany(world, Items.STONE_AXE, 1);
+        if (plan.stoneSword) dropMany(world, Items.STONE_SWORD, 1);
+        // بنفس ترتيب SurvivalPlan.Iron
+        Item[] iron = {Items.IRON_PICKAXE, Items.IRON_SWORD, Items.IRON_CHESTPLATE, Items.IRON_LEGGINGS,
+                Items.IRON_HELMET, Items.IRON_BOOTS, Items.IRON_AXE, Items.IRON_SHOVEL};
+        for (int i = 0; i < plan.ironMade && i < iron.length; i++) dropMany(world, iron[i], 1);
+    }
+
+    private void dropMany(ServerWorld world, Item item, int count) {
+        while (count > 0) {
+            ItemStack stack = new ItemStack(item);
+            int n = Math.min(count, stack.getMaxCount());
+            stack.setCount(n);
+            dropStack(world, stack);
+            count -= n;
+        }
     }
 
     public boolean isRetreating() {
@@ -270,6 +306,8 @@ public class AiPlayerEntity extends PathAwareEntity {
         private final Set<BlockPos> unreachable = new HashSet<>();
         private BlockPos log, stair, mining, ore, cave, surface;
         private Direction dir = Direction.NORTH;
+        private final java.util.ArrayDeque<BlockPos> trail = new java.util.ArrayDeque<>();
+        private int steps;
         private int mineTime, walkTime, cooldown, caveTime, searchWait;
 
         WorkGoal() {
@@ -530,7 +568,7 @@ public class AiPlayerEntity extends PathAwareEntity {
         }
 
         private void findCave() {
-            BlockPos found = BlockPos.findClosest(getBlockPos(), 16, 12, this::isCave)
+            BlockPos found = BlockPos.findClosest(getBlockPos(), 28, 20, this::isCave)
                     .map(BlockPos::toImmutable).orElse(null);
             if (found == null) return;
             Path path = getNavigation().findPathTo(found, 1);
@@ -577,8 +615,25 @@ public class AiPlayerEntity extends PathAwareEntity {
             }
             Vec3d target = Vec3d.ofBottomCenter(stair);
             getMoveControl().moveTo(target.x, target.y, target.z, 1.0);
-            if (getBlockPos().equals(stair)) stair = null;
-            else if (++walkTime > 60) turn();
+            if (getBlockPos().equals(stair)) {
+                sealBehind(stair);
+                stair = null;
+            } else if (++walkTime > 60) turn();
+        }
+
+        // كل خطوتين يسد الممر خلفه ببلوكتين
+        private void sealBehind(BlockPos now) {
+            if (!trail.isEmpty() && !trail.peekLast().isWithinDistance(now, 3)) trail.clear();
+            trail.addLast(now);
+            if (trail.size() > 3) trail.removeFirst();
+            if (++steps % 2 != 0 || trail.size() < 3 || plan.cobble < 2) return;
+            BlockPos back = trail.peekFirst();
+            for (BlockPos pos : new BlockPos[]{back, back.up()}) {
+                if (getEntityWorld().getBlockState(pos).isReplaceable()) {
+                    getEntityWorld().setBlockState(pos, Blocks.COBBLESTONE.getDefaultState());
+                    plan.cobble--;
+                }
+            }
         }
 
         private void mineAndCollect(BlockPos pos) {
@@ -633,7 +688,9 @@ public class AiPlayerEntity extends PathAwareEntity {
             Vec3d c = Vec3d.ofCenter(pos);
             getLookControl().lookAt(c.x, c.y, c.z);
             if (++mineTime % 5 == 0) swingHand(Hand.MAIN_HAND);
+            getEntityWorld().setBlockBreakingInfo(getId(), pos, Math.min(9, mineTime / 3));
             if (mineTime < 30) return false;
+            getEntityWorld().setBlockBreakingInfo(getId(), pos, -1);
             // الخامات الإضافية تسقط أغراضاً لتُلتقط
             boolean drop = CaveExploreGoal.isExtraOre(getEntityWorld().getBlockState(pos));
             getEntityWorld().breakBlock(pos, drop, AiPlayerEntity.this);

@@ -124,7 +124,9 @@ public class CaveExploreGoal extends Goal {
                 }
                 ai.getLookControl().lookAt(ore.getX() + 0.5, ore.getY() + 0.5, ore.getZ() + 0.5);
                 if (++mineTime % 5 == 0) ai.swingHand(Hand.MAIN_HAND);
+                ai.getEntityWorld().setBlockBreakingInfo(ai.getId(), ore, Math.min(9, mineTime / 3));
                 if (mineTime >= 30) {
+                    ai.getEntityWorld().setBlockBreakingInfo(ai.getId(), ore, -1);
                     ai.getEntityWorld().breakBlock(ore, true, ai);
                     visited.add(ore);
                     search();

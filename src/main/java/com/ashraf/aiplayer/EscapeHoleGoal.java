@@ -11,6 +11,7 @@ import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.util.Hand;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
+import net.minecraft.world.Heightmap;
 import net.minecraft.world.World;
 
 import java.util.EnumSet;
@@ -45,6 +46,14 @@ public class EscapeHoleGoal extends Goal {
         BlockPos here = ai.getBlockPos();
         BlockPos goal = ai.lootSpot();
         if (goal == null && ai.plan().next() == SurvivalPlan.Step.CHOP_WOOD) goal = ai.surface();
+        if (goal == null && ai.plan().next() == SurvivalPlan.Step.CHOP_WOOD) {
+            int top = ai.getEntityWorld().getTopY(Heightmap.Type.MOTION_BLOCKING_NO_LEAVES,
+                    here.getX(), here.getZ());
+            // تحت الأرض: لا توجد طريق، فيبني للأعلى
+            if (top >= here.getY() + 4 && !ai.getEntityWorld().isSkyVisible(here)) {
+                return new BlockPos(here.getX(), top, here.getZ());
+            }
+        }
         if (goal == null && !AiPlayerEntity.isHunted()) {
             PlayerEntity player = ai.getEntityWorld().getClosestPlayer(ai, 32);
             if (player != null && player.isOnGround()) goal = player.getBlockPos();
@@ -76,7 +85,7 @@ public class EscapeHoleGoal extends Goal {
 
     @Override
     public boolean shouldContinue() {
-        if (base == null || placed >= 32 || time > 1200) return false;
+        if (base == null || placed >= 128 || time > 9000) return false;
         if (ai.getBlockY() >= targetY && ai.isOnGround()) return false;
         // خرج من الحفرة
         return !(placed > 0 && ai.isOnGround() && ai.getEntityWorld().isSkyVisible(ai.getBlockPos())
@@ -105,7 +114,9 @@ public class EscapeHoleGoal extends Goal {
             mineTime = 0;
         }
         if (++mineTime % 5 == 0) ai.swingHand(Hand.MAIN_HAND);
+        ai.getEntityWorld().setBlockBreakingInfo(ai.getId(), pos, Math.min(9, mineTime / 3));
         if (mineTime < 30) return;
+        ai.getEntityWorld().setBlockBreakingInfo(ai.getId(), pos, -1);
         BlockState s = ai.getEntityWorld().getBlockState(pos);
         ai.getEntityWorld().breakBlock(pos, false, ai);
         if (s.isIn(BlockTags.DIRT)) ai.inventory().bag().addStack(new ItemStack(Items.DIRT));
